@@ -161,3 +161,76 @@ Nanite 지오메트리를 그리는 방식에서 나오는 것이지 "Nanite가 
 
 상점 외벽 원본 임포트에서 degenerate tangent / nearly-zero binormal 경고가 나왔습니다.
 무엇이 실제로 잘못 보이는지 확인하기 전에 자동 수정을 걸면 원인을 잃습니다.
+
+---
+
+## 게임플레이 코드 (9/8 ~ 9/16)
+
+### 생성자에서 `ConstructorHelpers`로 블루프린트를 로드하면 세션 전체가 깨진다
+
+무기·게임모드 생성자에서 `FClassFinder`로 애님 블루프린트와 캐릭터 블루프린트를 로드하자,
+**아무 레벨이나 아무 게임모드에서나** 마네킹 캐릭터가 스폰되는 순간 `AnimInstance.h:937` `check(Subsystem)`으로 죽었습니다.
+템플릿 레벨까지 죽고 콜스택에 우리 코드가 없어서 원인을 찾기 어려웠습니다.
+생성자는 모듈 로드 시점에 CDO를 만들며 실행되는데, 그때 애님 클래스를 끌어오면 반쯤 초기화된 채 남습니다.
+클래스별로 파인더를 하나씩 걷어내며 좁혔고, 어느 한쪽만 남아도 죽었습니다.
+
+> **규칙 — 생성자에서는 컴포넌트만 만든다.** 에셋은 `BeginPlay`/`InitGame`에서 `LoadObject`/`LoadClass`로,
+> 자식이 지정할 값은 소프트 참조(`TSoftObjectPtr`/`TSoftClassPtr`)로 둔다. 소프트 참조 대입은 로드하지 않는다.
+
+### 설치형 엔진의 `UE5Rules.dll`은 지우면 안 된다
+
+빌드가 `Expecting to find a type ... named 'RD'`(RulesError)로 막혔습니다. Rider가 엔진에 설치한 RiderLink 플러그인이
+룰 어셈블리 캐시보다 나중에 들어와 캐시에 없었기 때문입니다. "파생 파일이니 지우면 재생성된다"고 판단해 지웠는데,
+**설치형(binary) 엔진은 룰 어셈블리를 읽기 전용으로 취급해 재생성하지 않습니다.** `-ForceRulesCompile`로도 풀리지 않습니다.
+
+복구: `Engine/Build/InstalledBuild.txt`를 잠시 옮겨 설치형 판정을 끈 상태에서
+`UnrealBuildTool.dll -Mode=QueryTargets -Project=<uproject>`를 실행하면 C++ 컴파일 없이 캐시만 다시 만들어집니다.
+실행 직후 표식 파일을 반드시 원위치합니다. 이 캐시는 런처 검증이나 Rider에 의해 다시 덮일 수 있어 같은 증상이 반복될 수 있습니다 (9/15에 재발).
+
+### 폰을 파괴해도 엔진은 플레이어를 부활시키지 않는다
+
+템플릿 주석은 *"destroy the character to force the PC to respawn"* 이라고 하지만, 엔진이 `RestartPlayer`를 자동으로 부르는 경로는
+`APlayerController::StartFire` 하나뿐이고 이는 옛 입력 경로라 Enhanced Input에서는 도달하지 않습니다.
+`Destroy()`만 하면 플레이어는 폰 없이 영원히 남습니다. 컨트롤러를 미리 잡아두고 파괴 뒤 직접 `GameMode->RestartPlayer(컨트롤러)`를 불러야 합니다.
+
+### Live Coding은 생성자를 다시 실행하지 않는다
+
+`StartingWeapons.Add(...)`를 생성자에 추가하고 `Ctrl+Alt+F11`로 컴파일하자 무기가 여전히 하나였습니다.
+생성자는 CDO를 만들 때 한 번 실행되고, Live Coding은 함수 본문만 갈아끼웁니다.
+**생성자·새 클래스·`UPROPERTY` 추가는 에디터 재시작**, 함수 본문 수정만 Live Coding입니다.
+총 위치 오프셋을 `BeginPlay`에 둔 것도 같은 이유입니다 — 값을 고칠 때마다 재시작하지 않으려고.
+
+### 트리거 볼륨을 `WorldStatic`으로 두면 손이 꺾인다
+
+미션 진입 박스 안에 들어가면 1인칭 팔이 뒤틀렸습니다. 템플릿 픽업을 따라 `SetCollisionObjectType(ECC_WorldStatic)`으로 둔 것이 원인이었습니다.
+1인칭 손 리그(`Ctrl_HandAdjusment_*`)가 총이 벽을 뚫지 않도록 지형을 훑는데, 트리거가 지형으로 분류되어 보이지 않는 벽으로 인식됐습니다.
+응답 목록(`Pawn`만 `Overlap`)은 문제가 아니었고 **ObjectType을 `WorldDynamic`으로** 바꾸면 됩니다.
+픽업의 작은 구체에서는 드러나지 않고 4m 박스에서 드러났습니다.
+
+### `UFUNCTION(Exec)`는 레벨에 배치한 액터에서 동작하지 않는다
+
+콘솔은 PlayerController → PlayerInput → LevelScriptActor → 조종 중인 Pawn → HUD → GameMode → CheatManager → GameState → CameraManager
+순서로 **정해진 객체만** 뒤집니다 (`Player.cpp:122`). 미션 액터의 `Exec` 함수는 잡히지 않습니다.
+어디에도 속하지 않는 명령은 `FAutoConsoleCommandWithWorld`로 등록합니다. 콘솔 자동완성에 옛 명령이 남아 보이는 것은 `Saved/Config/.../Input.ini`의 입력 기록입니다.
+
+### 인터페이스 매개변수를 `Instigator`로 이름 짓지 않는다
+
+`AActor`에 이미 `Instigator` 멤버가 있어(`Actor.h:1010`), 그 이름의 매개변수는 `error C4458`(멤버를 숨김)로 컴파일이 막힙니다.
+언리얼은 가림을 경고가 아니라 에러로 취급합니다. 인터페이스를 구현할 액터가 여럿이면 인터페이스 쪽에서 이름을 바꿔야 매번 걸리지 않습니다. `Owner`, `Tags`도 같은 부류입니다.
+
+### 리팩터링 때 인접 코드가 같이 지워질 수 있다
+
+게임모드에서 `ActiveMission` 블록을 지우면서 바로 아래 있던 체크포인트 분기도 함께 사라졌습니다.
+주석("체크포인트가 없으면 PlayerStart 사용")만 남고 `if`가 없어서 `SetCheckpoint`가 무효였고, 항상 `PlayerStart`로 부활했습니다.
+빌드는 통과하므로 알아채기 어렵습니다. **주석만 남은 함수를 의심**하고, 리팩터링 후에는 관련 기능을 한 번 돌려봅니다.
+
+### 유니티 빌드 때문에 빠진 include가 늦게 드러난다
+
+`#include`를 빼먹어도 유니티 빌드에서 옆 파일의 include가 딸려와 우연히 컴파일됩니다.
+그 파일을 수정하면 UBT가 유니티에서 빼내 혼자 컴파일하고, 그때 에러가 납니다. "될 때도 있고 안 될 때도 있는" 증상입니다.
+헤더는 전방 선언, `.cpp`는 직접 include를 원칙으로 하고, 확인이 필요하면 `-DisableUnity`로 빌드합니다.
+
+### 무기 교체 키는 `Q`가 아니라 `Left Shift`였다
+
+`.uasset`을 `strings`로 훑어 "Q"가 보인다고 키맵을 단정했다가 틀렸습니다. `IMC_Weapons`의 실제 매핑은 `default_key_mappings` 구조체 안에 있고
+`IA_SwapWeapon ← LeftShift`였습니다. 에셋 내용은 에디터에서 열어 보는 것이 가장 빠르고 정확합니다.

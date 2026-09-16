@@ -18,6 +18,10 @@
 - [[08 · Nanite 고정 오버헤드|08-Nanite-Overhead]]
 - [[09 · Nanite vs LOD 설계|09-Nanite-vs-LOD-Plan]]
 
+**게임플레이**
+- [[13 · 게임플레이 코드 구조|13-Gameplay-Code]]
+- [[14 · 일정|14-Schedule]]
+
 **연구 · 기록**
 - [[10 · CP2077 에셋 학습|10-CP77-Asset-Study]]
 - [[11 · 함정과 해결 기록|11-Pitfalls]]
