@@ -234,3 +234,80 @@ Nanite 지오메트리를 그리는 방식에서 나오는 것이지 "Nanite가 
 
 `.uasset`을 `strings`로 훑어 "Q"가 보인다고 키맵을 단정했다가 틀렸습니다. `IMC_Weapons`의 실제 매핑은 `default_key_mappings` 구조체 안에 있고
 `IA_SwapWeapon ← LeftShift`였습니다. 에셋 내용은 에디터에서 열어 보는 것이 가장 빠르고 정확합니다.
+
+---
+
+## 게임플레이 코드 (9/17 ~ 9/22)
+
+### 부활한 폰은 빙의보다 먼저 `BeginPlay`가 끝난다
+
+프롬프트 위젯을 캐릭터 `BeginPlay`에서 `IsLocallyControlled()`일 때 만들었더니, 첫 스폰에서는 되고 **한 번 죽은 뒤에는 어떤 대상을 봐도 안 떴습니다.**
+첫 스폰은 월드가 아직 시작 전이라 폰의 `BeginPlay`가 보류되고 그 사이에 `Possess`가 끝나지만,
+부활은 월드가 이미 돌고 있어 `SpawnActor` 직후 `BeginPlay`가 실행되고 **그 다음에** 빙의합니다. 그래서 조건이 거짓이었습니다.
+
+> **규칙 — 폰의 `BeginPlay`에서 컨트롤러를 전제하지 않는다.** 컨트롤러가 필요한 초기화는 `PossessedBy` / `OnPossess` / `PawnClientRestart` 쪽이다.
+> **HUD는 폰이 아니라 컨트롤러가 소유한다** — 폰은 죽고 컨트롤러는 남는다. 목표·대화·프롬프트 위젯 셋을 같은 자리로 옮겼고, 폰에 묶이는 것은 `OnPossess`에서 재바인딩한다.
+
+3-A의 부활 검증(체크포인트·무기·미션 단계)은 전부 통과했는데 **부활 + 상호작용 조합**만 시험하지 않아 늦게 드러났습니다.
+첫 스폰에서만 통과하는 검증을 조심하고, 부활 후 같은 시나리오를 한 번 더 도는 것을 검증 순서에 넣습니다.
+
+### World Partition은 스트림 아웃 후 GC를 강제하지 않는다
+
+데이터 레이어를 `Unloaded → Activated`로 되돌려도 **밀어놓은 상자가 밀린 자리 그대로** 돌아왔습니다.
+일반 레벨 스트리밍은 내려간 뒤 GC를 강제하지만 WP는 셀이 많아 히치를 피하려고 그걸 끕니다(`GLevelStreamingForceGCAfterLevelStreamedOut = 0`).
+그리고 엔진은 **GC 전에 남아 있는 레벨을 그대로 재사용**합니다. 콘솔 명령으로 시험했을 때 됐던 것은 두 명령 사이에 우연히 GC가 돌았기 때문입니다.
+
+"월드에서 빠졌는가"만 보는 확인은 세 번 다 실패했습니다(`IsAllStreamingCompleted`, 액터 순회, `GetLoadedLevel`).
+정답은 **"메모리에서 사라졌는가"** — 셀 레벨 패키지를 `StaticFindObjectFast`로 찾아보고, 남아 있으면 `ForceGarbageCollection(true)` 후 다음 틱에 다시 확인합니다.
+
+### 에디터의 Build Paths는 로드된 리전만 굽는다
+
+WP 레벨에서 NavMesh 볼륨을 크게 잡고 Build Paths를 눌러도 `build time: 0.00s`, P 키에 아무것도 안 떴습니다.
+엔진이 볼륨 전체가 아니라 **볼륨 ∩ 사용자가 로드한 리전**만 굽기 때문입니다 — 안 로드된 셀의 바닥은 메모리에 없으니 구울 수 없습니다.
+World Partition 창에서 플레이 구역 전체를 Load Region 한 뒤 다시 구우면 됩니다. 블록아웃을 고친 뒤에는 이 절차를 반복하거나 커맨드릿을 씁니다.
+
+### StateTree 태스크의 인스턴스 데이터는 상태에 들어올 때마다 초기화된다
+
+순찰 인덱스를 태스크에 뒀더니 매번 같은 지점만 골랐습니다. 태스크 인스턴스 데이터는 상태를 나가면 버려지고 다시 들어오면 에셋 기본값입니다.
+상태를 넘어 유지되어야 하는 값은 **액터나 컴포넌트**가 들어야 합니다.
+
+### StateTree가 블루프린트 클래스에 바인딩돼 있으면 재부모가 크래시를 낸다
+
+적을 C++ 서브클래스로 만들고 BP를 재부모하자 `PropertyBindingBindingCollection.cpp`의 `IsChildOf` 단언으로 죽었습니다.
+템플릿 트리의 Context Actor Class가 `BP_ShooterNPC_C`이고 노드들이 그 클래스의 BP 속성에 직접 바인딩돼 있어서,
+자식이 아닌 클래스가 컨텍스트로 오면 매 틱 복사에서 터집니다. **컴파일은 통과하고 런타임에 터집니다.**
+
+해결은 상속 방향을 바꾸는 것이었습니다 — 적 BP를 `BP_ShooterNPC`의 **Child Blueprint**로 만들고,
+우리 로직(미션 등록·순찰 경로)은 **컴포넌트**로 붙입니다. 템플릿 자산을 하나도 수정하지 않습니다.
+참고로 클래스 선택 드롭다운은 `abstract` 클래스를 숨기므로, C++ 부모를 컨텍스트로 지정하려는 시도 자체가 막히기도 합니다.
+
+### 프로퍼티 참조에 **쓰려면** 모듈 의존이 하나 더 필요하다
+
+`TStateTreePropertyRef<FVector>::GetMutablePtr`를 쓰자 링크에서 `FPropertyBindingBindingCollection::GetAddress`를 못 찾았습니다.
+템플릿 태스크들은 값을 읽기만 해서 드러나지 않았고, 쓰기를 처음 하면서 `PropertyBindingUtils` 의존이 생겼습니다. `Build.cs`에 추가하면 됩니다.
+
+### 약한 포인터는 대상이 파괴되면 스스로 `nullptr`이 된다 — "변화 없음"으로 오판된다
+
+키를 주워 `Destroy()`하자 프롬프트가 화면에 남았습니다. 상호작용 컴포넌트가 "대상이 바뀔 때만 방송"하는데,
+`CurrentTarget`이 스스로 `nullptr`이 되어 새 트레이스 결과(`nullptr`)와 같다고 판정됐기 때문입니다.
+파괴되지 않는 문·NPC에서는 드러나지 않았습니다. `TWeakObjectPtr::IsStale()`도 변화로 취급하면 됩니다.
+
+### 새 `UPROPERTY`·새 클래스를 에디터 켠 채 빌드하면 기존 인스턴스가 옛 클래스에 남는다
+
+컴포넌트에 프로퍼티를 추가하고 에디터를 켠 채 빌드하자, 레벨에 이미 놓인 적들의 컴포넌트를 `FindComponentByClass`가 못 찾았습니다.
+핫 리로드가 클래스를 재생성했고 기존 인스턴스는 옛 클래스 객체였기 때문입니다. `BeginPlay`는 옛 클래스 쪽에서 계속 돌아 로그가 섞여 더 헷갈립니다.
+같은 원인으로 인터페이스 구현이 등록되지 않아 `Implements<>()`가 false가 되기도 합니다.
+
+> **규칙 — 새 클래스·새 `UPROPERTY`·구조체 변경은 에디터를 끄고 빌드한다.** 함수 본문만이면 Live Coding.
+> 에디터를 끄고도 `Unable to delete hot-reload file`이 나면 프로세스가 아직 살아 있는 것이니 작업 관리자에서 확인하고,
+> `Binaries/Win64/`의 번호 붙은 DLL·PDB를 지운 뒤 다시 빌드합니다.
+
+### 에디터에서 설정만 바꾸고 저장하지 않으면 PIE는 되고 커밋은 빈다
+
+액터에 미션·데이터 테이블·레이어를 지정하고 플레이하면 잘 되는데, 레벨을 저장하지 않으면 `__ExternalActors__` 파일에는 아무것도 없습니다.
+PIE는 메모리 값으로 돌기 때문입니다. 이 함정만 세 번 밟았습니다 — **커밋 전에 액터 파일이 실제로 갱신됐는지 확인**합니다.
+
+### `error C4458`은 `Instigator` 말고도 온다
+
+`APlayerController`에는 `Character` 멤버가 있어서 지역 변수를 `Character`로 지으면 같은 에러가 납니다.
+`Owner`, `Tags`, `Instigator`, `Character` — 엔진 기본 클래스의 멤버 이름은 지역 변수로 쓰지 않습니다.

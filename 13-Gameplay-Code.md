@@ -3,7 +3,7 @@
 Neon District 고유의 C++ 층이 어떻게 생겼고 왜 그렇게 짰는지 정리한 페이지입니다.
 저장소의 `docs/neon_district_code.md`를 읽기 좋게 줄인 것으로, 세부는 그 문서를 봅니다.
 
-기준 커밋: `3264eb1` (2026-09-16)
+기준 커밋: `6b39585` (2026-09-22)
 
 ---
 
@@ -18,11 +18,14 @@ AGameModeBase
  └─ AShooterGameMode (템플릿, abstract)
      └─ ANeonDistrictGameMode        폰·컨트롤러·UI 지정, 시작 무기, 체크포인트 재시작
 
+APlayerController
+ └─ AShooterPlayerController (템플릿, abstract)
+     └─ ANeonDistrictPlayerController   HUD 소유(목표·프롬프트·대화), 대화 중 입력 잠금
+
 ACharacter
  └─ ACyberPunkProjectCharacter (템플릿)
      └─ AShooterCharacter (템플릿)
          └─ ANeonDistrictCharacter   리스폰 대신 재시작 요청, OnDied 방송, 상호작용
-             └─ BP_NeonDistrictCharacter   메시·애님·입력 (BP_ShooterCharacter 복제 후 부모 변경)
 
 AActor
  └─ AShooterWeapon (템플릿, abstract)
@@ -31,12 +34,32 @@ AActor
          └─ ANeonDistrictRifle            두 손 애님, 연사 30발
 
 AActor
- └─ ANeonDistrictMission (abstract)   진입 트리거, 상태 머신, 사망 카운트, 재시도 루프, 랭크
-     └─ AWarehouseMission               적 → 창고 키 → 아이템 → 복귀
+ └─ ANeonDistrictMission (abstract)       상태, 분류, 진입 트리거, 등록부 등록, OnStateChanged
+     └─ ANeonDistrictMainMission (abstract)  체크포인트, 사망 카운트, 구간 리셋, 랭크
+         └─ AWarehouseMission                적 → 키 → 창고 → 아이템 → 복귀
 
-IInteractable                          문·키·창고·NPC가 할 약속
-UInteractionComponent                  시선 앞 탐색, E키
-UInteractionPromptWidget               프롬프트 표시
+UWorldSubsystem
+ └─ UMissionRegistry                  받은 미션 목록. 분류(Main/Side)별 질의
+
+UUserWidget
+ ├─ UInteractionPromptWidget          시선 대상의 프롬프트
+ ├─ UMissionObjectiveWidget           현재 목표 문구 (분류 하나를 추적)
+ └─ UDialogueWidget                   대사 한 줄씩
+
+구간 액터 (전부 DL_Mission 레이어 안, 등록부로 미션을 찾는다)
+ ├─ AWarehousePickup                  키·데이터칩. 단계 조건과 다음 단계가 프로퍼티
+ ├─ AWarehouseDoor                    키를 가진 뒤 열리는 문
+ ├─ AWarehouseShutter                 아이템 획득 시 열리는 복귀 지름길
+ ├─ APatrolRoute                      순찰 점 배열
+ └─ BP_NeonDistrictEnemy              BP_ShooterNPC 자식 + UMissionEnemyComponent
+
+AActor
+ └─ AFixerNPC                         미션을 주는 NPC. 대사 테이블과 시작 행
+
+IInteractable                         문·키·NPC가 할 약속
+UInteractionComponent                 시선 앞 탐색, E키
+UMissionEnemyComponent                미션 등록 + 경로 참조 + 순찰 진행
+FStateTreeNextPatrolPointTask         StateTree 태스크 — 다음 순찰 지점
 ```
 
 ### 왜 템플릿에서 시작했나
@@ -48,7 +71,7 @@ UInteractionPromptWidget               프롬프트 표시
 | 템플릿 | 기획 | 고친 곳 |
 |---|---|---|
 | 사망 후 5초 자동 리스폰, 맨손 | 체크포인트에서 재시작, 무기 유지 | `ANeonDistrictCharacter::Die`, `GameMode::SetPlayerDefaults` |
-| 스포너가 적을 무한 리스폰 | 미션이 시작할 때 생성, 죽으면 리셋 | (3주차 예정) `AWarehouseMission::SetupSegment` |
+| 스포너가 적을 무한 리스폰 | 미션이 시작할 때 생성, 죽으면 리셋 | 적을 `DL_Mission` 레이어에 배치, `SetupSegment`가 레이어 재활성화 |
 | 팀 스코어 | 미션 상태와 사망 횟수 → 랭크 | `ANeonDistrictMission` |
 
 ---
@@ -110,7 +133,7 @@ StartMission()
 enum class EMissionState { NotAccepted, Accepted, InProgress, Completed };
 
 // 자식 — 이 미션만의 세부
-enum class EWarehouseStep { Fighting, KeyDropped, ItemAcquired, Returning };
+enum class EWarehouseStep { Fighting, KeyDropped, KeyAcquired, ItemAcquired };
 ```
 
 `InProgress`에 머무는 동안 트리거를 드나들어도 무시됩니다. 미션은 **한 번 시작되면 완료까지 진행 중**이고,
@@ -136,6 +159,163 @@ HUD·창고 문·NPC는 열거형 값을 직접 보지 않고 `GetObjectiveText(
 
 ---
 
+## 미션을 찾는 통로 — 등록부
+
+HUD·문·NPC가 "지금 미션"을 알아야 하는데, 게임모드는 미션을 모르는 채로 두고 싶었습니다.
+`UMissionRegistry`(월드 서브시스템)가 그 통로입니다. **상태는 들지 않고 목록만** 듭니다 — 꺼낸 뒤 미션에게 물어봅니다.
+
+```text
+ANeonDistrictMission ──Register/Unregister──▶ UMissionRegistry (UWorldSubsystem)
+        │                                          │ OnActiveMissionsChanged(미션, 등록여부)
+        │ OnStateChanged(미션)                       ▼
+        └────────────────────────────────▶ UMissionObjectiveWidget → "적을 처리하세요"
+```
+
+**등록 시점은 수락(`AcceptMission`)입니다.** 처음엔 미션 시작(트리거 진입)에 뒀는데, 그러면 `Accepted` 상태의
+"건물에 진입하세요"를 HUD가 영영 못 봅니다. 등록부의 의미를 "진행 중"이 아니라 **"받은 미션"** 으로 잡았습니다.
+
+**분류는 속성으로.** `EMissionCategory { Main, Side }` 를 미션의 프로퍼티로 두고 등록부는 분류별로 질의합니다.
+메인용·사이드용 등록부를 따로 만들지 않은 이유는, 둘이 같은 종류의 물건이고 다른 건 속성 하나뿐이라
+세 번째 분류가 생겨도 enum 값 하나로 끝나기 때문입니다. 대신 **행동**(체크포인트·사망 카운트·구간 리셋)은
+`ANeonDistrictMainMission`으로 내려 사이드 미션이 메인의 체크포인트를 덮어쓸 수 없게 계층으로 분리했습니다.
+
+**주입과 조회의 기준.** 프롬프트 위젯은 컴포넌트를 `BindToComponent`로 **주입**받고, 목표 위젯은 등록부를
+`GetSubsystem`으로 **직접 조회**합니다. 선택지가 있으면 주입(컴포넌트는 폰마다 하나), 유일하면 조회(등록부는 월드에 하나).
+전역으로 하나인 것을 주입하는 건 확장성이 아니라 형식입니다.
+
+---
+
+## 구간 리셋 — 데이터 레이어 재활성화
+
+죽으면 구간 안의 것(적·키·문·칩·셔터)이 처음 상태로 돌아가야 합니다. 되돌릴 대상마다 리셋 코드를 쓰는 대신
+전부 런타임 데이터 레이어 `DL_Mission`에 넣고 **레이어를 내렸다 올려** 디스크 저장 상태로 다시 읽게 했습니다.
+초기 상태를 `Unloaded`로 두면 "수락 전엔 적이 없다"도 코드 없이 충족됩니다.
+
+문제는 "내렸다 올리기"가 생각보다 두 단계였다는 점입니다.
+
+1. `SetDataLayerRuntimeState(Unloaded)`는 셀 스트리밍 레벨에 **플래그만** 켭니다. 같은 프레임에 `Activated`가 오면 플래그만 도로 뒤집힙니다.
+2. 내려간 레벨이 GC 전이면 엔진이 **그 레벨을 그대로 재사용**합니다. 일반 레벨 스트리밍은 스트림 아웃 뒤 GC를 강제하지만,
+   **World Partition은 셀이 많아 히치를 피하려고 그 강제 GC를 끕니다.** 그래서 기본 GC 주기(약 60초) 안에 올리면 밀린 상자가 밀린 자리 그대로 돌아왔습니다.
+
+해결: 내리기 전에 레이어 셀의 레벨 패키지 이름을 기억해 두고, 타이머로 ① 셀이 월드에서 빠졌는지 → ② 그 패키지가 메모리에서 사라졌는지를
+순서대로 확인합니다. ②가 아직이면 `ForceGarbageCollection(true)`로 다음 틱 GC를 요청하고 다시 기다립니다.
+**World Partition이 끈 GC를 이 레이어에 한해 대신 거는 셈**이고, 전체 리셋에 약 0.2초 — 부활 대기 2초 안에 끝납니다.
+
+> 전역 콘솔 변수로 레벨 재사용을 끄는 방법도 있지만, GC 전까지 셀이 안 올라와 최대 60초 빈 구간이 생기고
+> 모든 셀의 스트리밍 성능에 영향을 줍니다. 미션 하나 때문에 전역을 바꿀 일이 아닙니다.
+
+원인을 찾은 방법은 **혼자 도는 임시 테스트**였습니다. `-NDSegmentTest` 인자로 실행하면 타이머가 레이어를 올리고,
+테스트 상자를 밀고, 구간을 리셋하고, 0.05초마다 상태를 로그로 찍습니다. 재활성화 전후 **액터 이름이 같다**는 것이
+"새로 만든 게 아니라 같은 객체"라는 증거였고, 거기서 엔진의 재사용 코드를 찾아 들어갔습니다.
+
+---
+
+## NPC 대화 — 데이터가 정하는 분기
+
+```text
+E → AFixerNPC::Interact
+      PickStartRow()                미션 상태로 시작 행 선택
+      PC->StartDialogue(테이블, 행)  위젯 열고 이동·시점·무기 입력 잠금
+E → 다음 줄 → 줄의 Effect 적용 → 마지막 줄을 넘기면 닫힘, 입력 복구
+```
+
+| 미션 상태 | `CanComplete()` | 시작 행 | 줄 끝 Effect |
+|---|---|---|---|
+| `NotAccepted` | — | `Intro_1` → … | `AcceptMission` |
+| `Accepted` / `InProgress` | false | `InProgress_1` | — |
+| `InProgress` | **true** (`ItemAcquired`) | `Return_1` → … | `CompleteMission` |
+| `Completed` | — | `Completed_1` | — |
+
+**분기는 두 층입니다.** 1층은 미션 공통 상태(`EMissionState`)라 `switch`로 직접 봅니다.
+2층 "아이템을 들고 왔나"는 창고 미션의 세부 단계지만 NPC는 그걸 모릅니다 — 미션에 `virtual bool CanComplete()`를 두고
+자식이 답합니다. 다른 미션이 와도 NPC 코드는 그대로입니다.
+
+**`CanComplete()`는 두 곳에서 쓰입니다** — 대사 선택과 `CompleteMission()`의 가드. 같은 함수라 둘이 어긋날 수 없고,
+데이터 테이블에 Effect를 잘못 넣어도 조기 완료가 일어나지 않습니다.
+
+**위젯은 미션을 모릅니다.** 줄의 Effect를 델리게이트로 던지고 적용은 NPC가 합니다.
+**시작 행만 코드가 고르고** 나머지는 테이블의 `NextRow`가 잇습니다 — 행마다 "어느 상태에서 보이나" 조건을 다는 원안은
+위젯이 미션 상태를 알아야 해서 버렸습니다.
+
+**대화 중 입력 잠금.** 이동·시점은 `SetIgnoreMoveInput`/`SetIgnoreLookInput`, 사격·무기 전환은 **매핑 컨텍스트를 빼서** 막습니다
+(`IMC_Weapons` 제거 → 대화 끝나면 복구). Enhanced Input이 원래 이렇게 쓰라고 만든 방법이고 템플릿을 안 건드립니다.
+단, 컨텍스트를 빼도 **이미 눌린 자동사격에는 `Completed`가 오지 않아** 대화 시작 순간 `DoStopFiring()`을 직접 부릅니다.
+E는 `IMC_Default`에 있어 계속 들어오고, 캐릭터가 "대화 중인가"로 분기해 상호작용 대신 다음 줄로 보냅니다.
+
+---
+
+## 창고 콘텐츠 — 전부 등록부로 미션을 찾는다
+
+| 액터 | 하는 일 |
+|---|---|
+| `AWarehousePickup` | 프롬프트·주울 수 있는 단계·다음 단계가 전부 프로퍼티. 같은 클래스의 인스턴스 둘이 **키**와 **데이터칩**이 된다 |
+| `AWarehouseDoor` | 빈 경첩 컴포넌트가 루트, 문짝 메시를 옆으로 밀어 두어 액터 위치가 곧 회전축. `Step >= KeyAcquired`면 열린다 |
+| `AWarehouseShutter` | 상호작용이 아니라 **구독자**. 미션의 `OnStateChanged`를 받아 `ItemAcquired`에 위로 열린다 |
+
+셋 다 `DL_Mission` 안에 있고 미션은 레이어 밖입니다. 스트리밍되는 셀의 액터가 레이어 밖 액터를 직접 참조하면
+로드 순서가 문제가 되므로, **레벨 참조 대신 등록부에서 미션을 찾습니다** (`AWarehouseMission::FindActive`).
+레벨 참조가 없으니 레이어를 내렸다 올려도 끊어질 것이 없습니다.
+
+**문의 "잠겨 있다"는 프롬프트에 씁니다.** `CanInteract`가 false면 E가 조용히 무시되는데,
+왜 안 되는지를 프롬프트가 알려주면 플레이어가 키를 찾으러 갑니다 — 인터페이스가 프롬프트와 가능 여부를 따로 둔 이유입니다.
+
+---
+
+## 적 — NavMesh, 생성, 순찰
+
+### World Partition에서 NavMesh가 되는가 (9/21)
+
+3주차 최대 위험이라 적을 붙이기 전에 확인했습니다. **결과는 통과** — 템플릿 NPC를 플레이어와 다른 셀에 놓고 플레이하니 걸어와서 교전했습니다.
+중간에 두 가지를 알게 됐습니다.
+
+- **에디터의 Build Paths는 "로드된 리전"만 굽습니다.** WP 에디터에서 액터는 로드한 리전에만 존재하므로 안 로드된 셀의 바닥은 구울 수 없습니다.
+  리전을 하나도 로드하지 않은 채 눌러서 `build time: 0.00s`였고, P 키에도 아무것도 안 떴습니다.
+  플레이 구역 전체를 Load Region 한 뒤 다시 구우니 됐습니다. 재현성 있는 방법은 `WorldPartitionNavigationDataBuilder` 커맨드릿입니다.
+- **`NavDataChunkActor`는 안 생깁니다.** 5.8에서는 WP 레벨이라도 기본이 "항상 로드되는 `RecastNavMesh` 액터 하나에 타일 전부 저장"이고
+  셀 단위 청크 분할은 옵션입니다. 150×150m에 13KB면 쪼갤 이유가 없고, 쪼개면 경로가 셀 경계를 넘을 때 목적지 셀이 안 올라와 있는 위험만 얻습니다.
+  **기능을 안 쓴 것도 판단입니다.**
+
+### 적 생성 — 스포너 없이
+
+템플릿 스포너는 데스매치용 무한 리스폰입니다. 우리 미션은 개수가 고정이고 죽으면 처음 상태로 돌아가야 하므로
+**레벨에 직접 배치 + 레이어 리셋**이 맞습니다. 레이어가 올라오면 각 적의 `UMissionEnemyComponent`가
+`BeginPlay`에서 미션에 자기를 등록합니다 — **미션은 적이 몇 명인지 미리 모릅니다.** 등록된 수가 곧 그 구간의 적 수라,
+적을 더 놓거나 빼도 코드가 안 바뀝니다. 마지막 적이 죽으면 그 자리(템플릿이 붙이는 `Dead` 태그로 찾음)에 키를 스폰하고 다음 단계로 넘어갑니다.
+
+키만 런타임 스폰이라 레이어 밖이고, 그래서 **미션이 직접 챙깁니다** — 구간을 되돌릴 때 같이 파괴합니다.
+
+### 상태 전환은 템플릿이 이미 한다
+
+로드맵엔 Patrol → Investigate → Chase → Combat 네 상태로 적었지만, 실제 트리는 **세 상태 + 전역 감지 태스크**입니다.
+"Chase"는 별도 상태가 아니라 Attack 안에서 사격 위치를 EQS로 고르고 거기로 걷는 것이 곧 추격입니다 — 걷는 동안에도 병렬로 쏩니다.
+따로 나누면 오히려 "쫓는 동안은 안 쏨"이 됩니다.
+
+전환은 전역 `Sense Enemies` 태스크가 자극의 종류에 따라 세 델리게이트 중 하나를 방송해서 일어납니다:
+**직접 봄**(정면 콘 안 + 트레이스 무차단) → Attack, **부분 감지**(콘 밖·가려짐·소리) → Investigate, **Max Age 경과** → Patrol 복귀.
+부분 감지는 강도가 시간에 따라 감쇠한 이전 자극보다 클 때만 새 조사를 시작합니다 — 발소리마다 반응하지 않게 하는 장치입니다.
+
+### 순찰 — 우리가 바꾼 유일한 칸
+
+```text
+Search for Enemy
+ ├ Find Roam Location     Next Patrol Point → Parameters.TargetMovement_Location
+ ├ Move to Roam Location  Move To ← 같은 파라미터
+ └ Idle at Roam Location  Delay 2±1 → 반복
+```
+
+템플릿은 세 상태가 **트리 파라미터**로 값을 주고받습니다. 그래서 우리 태스크도 값을 "내놓는" 게 아니라
+EQS 태스크와 같은 형식으로 그 파라미터에 **씁니다**(`TStateTreePropertyRef<FVector>`). 트리 구조를 손대지 않고 태스크 한 줄만 갈아 끼웁니다.
+
+**순찰 진행은 태스크가 아니라 컴포넌트가 기억합니다.** StateTree 태스크의 인스턴스 데이터는 상태에 들어올 때마다 새로 만들어져서,
+처음엔 매번 같은 지점만 골랐습니다. "다음이 어디냐"는 적 자신의 기억이라 컴포넌트에 둡니다 — 죽어서 재생성되면 함께 초기화되니 레이어 리셋과 맞아떨어집니다.
+경로 액터는 상태가 없어서 적 여럿이 한 경로를 다른 위치·방향에서 돌 수 있고, 첫 진입은 가장 가까운 점부터라 한 점에 몰리지 않습니다.
+
+**템플릿 자산은 하나도 수정하지 않았습니다.** 트리는 복제본, AI 컨트롤러와 적은 Child Blueprint입니다.
+C++ 서브클래스로 재부모하는 길은 막혔습니다 — 템플릿 트리가 `BP_ShooterNPC_C`의 블루프린트 속성에 직접 바인딩돼 있어
+그 클래스의 자식이 아니면 런타임에 단언으로 죽습니다. 그래서 등록·경로 로직을 **컴포넌트**로 옮겼습니다.
+
+---
+
 ## 디버그 콘솔 명령
 
 레벨 액터에는 `UFUNCTION(Exec)`가 통하지 않아(콘솔은 정해진 객체만 뒤집니다)
@@ -145,7 +325,7 @@ HUD·창고 문·NPC는 열거형 값을 직접 보지 않고 `GetObjectiveText(
 |---|---|---|
 | `NDKill` | 캐릭터 (Pawn은 Exec 가능) | 즉사 |
 | `ND.AcceptMission` | 미션 | 배치된 미션 수락 |
-| `ND.SetMissionStep <0-3>` | 창고 미션 | 세부 단계 강제 전환 |
+| `ND.SetMissionStep <0-3>` | 창고 미션 | 세부 단계 강제 전환 (0 Fighting / 1 KeyDropped / 2 KeyAcquired / 3 ItemAcquired) |
 | `ND.MissionStatus` | 창고 미션 | 상태·단계·사망 횟수 출력 |
 
 ---
