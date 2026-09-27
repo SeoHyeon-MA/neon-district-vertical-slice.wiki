@@ -3,7 +3,7 @@
 Neon District 고유의 C++ 층이 어떻게 생겼고 왜 그렇게 짰는지 정리한 페이지입니다.
 저장소의 `docs/neon_district_code.md`를 읽기 좋게 줄인 것으로, 세부는 그 문서를 봅니다.
 
-기준 커밋: `6b39585` (2026-09-22)
+기준 커밋: `99392ef` (2026-09-23)
 
 ---
 
@@ -41,10 +41,12 @@ AActor
 UWorldSubsystem
  └─ UMissionRegistry                  받은 미션 목록. 분류(Main/Side)별 질의
 
-UUserWidget
+UUserWidget                          전부 PlayerController 가 소유하고, 폰에 묶이는 것은 OnPossess 에서 재바인딩
  ├─ UInteractionPromptWidget          시선 대상의 프롬프트
  ├─ UMissionObjectiveWidget           현재 목표 문구 (분류 하나를 추적)
- └─ UDialogueWidget                   대사 한 줄씩
+ ├─ UDialogueWidget                   대사 한 줄씩
+ ├─ UHealthBarWidget                  OnDamaged(0~1) 구독
+ └─ UCrosshairWidget                  OnAimingChanged(bool) 구독
 
 구간 액터 (전부 DL_Mission 레이어 안, 등록부로 미션을 찾는다)
  ├─ AWarehousePickup                  키·데이터칩. 단계 조건과 다음 단계가 프로퍼티
@@ -313,6 +315,77 @@ EQS 태스크와 같은 형식으로 그 파라미터에 **씁니다**(`TStateTr
 **템플릿 자산은 하나도 수정하지 않았습니다.** 트리는 복제본, AI 컨트롤러와 적은 Child Blueprint입니다.
 C++ 서브클래스로 재부모하는 길은 막혔습니다 — 템플릿 트리가 `BP_ShooterNPC_C`의 블루프린트 속성에 직접 바인딩돼 있어
 그 클래스의 자식이 아니면 런타임에 단언으로 죽습니다. 그래서 등록·경로 로직을 **컴포넌트**로 옮겼습니다.
+
+---
+
+## HUD — 컨트롤러가 소유하고 폰을 구독한다
+
+9/23 기준 화면에 있는 것: 목표 문구, 상호작용 프롬프트, 대화창, 체력 바, 크로스헤어.
+**템플릿 HUD는 전부 내렸습니다** (아래).
+
+```text
+ANeonDistrictPlayerController
+  BeginPlay    위젯 생성 + AddToPlayerScreen + 즉시 바인딩
+  OnPossess    폰에 묶이는 위젯을 새 폰으로 재바인딩
+  대화 중       크로스헤어 숨김, 이동·시점·무기 입력 잠금
+
+AShooterCharacter::OnDamaged(float)       → UHealthBarWidget    (템플릿 델리게이트 · 다이나믹)
+ANeonDistrictCharacter::OnAimingChanged(bool) → UCrosshairWidget (우리 델리게이트 · 일반 멀티캐스트)
+```
+
+**왜 컨트롤러가 소유하나.** 폰은 죽고 컨트롤러는 남습니다. 캐릭터가 위젯을 만들면 죽을 때마다 새로 생겨 쌓이고,
+무엇보다 **부활한 폰은 빙의 전에 `BeginPlay`가 끝나** 위젯을 만드는 조건 자체가 거짓이 됩니다 (8-7).
+폰에 묶는 위젯은 항상 두 곳에서 바인딩합니다 — `BeginPlay`(이미 폰이 있으면)와 `OnPossess`(폰이 바뀔 때).
+
+**같은 프로젝트에 델리게이트 두 종류가 있는 이유.** 체력 바가 구독하는 `OnDamaged`는 템플릿 것이라
+블루프린트용 다이나믹 델리게이트(`AddDynamic` + `UFUNCTION()` 핸들러)입니다. 크로스헤어가 구독하는 `OnAimingChanged`는
+우리가 만든 것이고 블루프린트에 노출할 이유가 없어 일반 멀티캐스트(`AddUObject` / `RemoveAll`)로 뒀습니다.
+
+**위젯은 값 하나만 받습니다.** 체력 바는 비율 0~1만 받아 `MaxHP`를 모르고, 크로스헤어는 `bool` 하나만 받아
+무기도 카메라도 FOV도 모릅니다. 밸런스를 바꿔도 UI를 안 건드립니다.
+
+### 조준 (ADS)
+
+우클릭을 누르면 1인칭 카메라의 시야각이 `AimFOV`로, 놓으면 원래대로 — `Tick`에서 `FInterpTo`, 목표에 닿으면 빠집니다.
+원래 시야각은 상수로 박지 않고 `BeginPlay`에서 읽습니다. 죽으면 조준을 해제해 상태가 부활 후로 새지 않게 합니다.
+
+총을 눈앞으로 당기는 진짜 ADS는 1인칭 조준 포즈 애니메이션이 필요해 아트 작업입니다.
+FOV 축소만으로 "조준 중"이 전달되고, 애님이 생기면 `bIsAiming`을 애님BP에 노출하면 됩니다.
+
+입력은 **새 `IMC_NeonDistrict`** 에 모읍니다. `IMC_Weapons`는 `Content/Variant_Shooter/`의 템플릿 에셋이라 건드리지 않고,
+대화 중 차단은 컨트롤러의 `DialogueBlockedContexts` 배열에 한 줄 추가로 끝납니다.
+
+### 대화 중 입력
+
+이동·시점은 `SetIgnoreMoveInput` / `SetIgnoreLookInput`, 사격·무기 전환·조준은 **매핑 컨텍스트를 빼서** 막습니다.
+컨텍스트를 빼도 **이미 눌린 자동사격에는 `Completed`가 오지 않으므로** 대화 시작 순간 `DoStopFiring()`도 직접 부릅니다.
+
+넘기기는 E와 좌클릭 둘 다입니다. 좌클릭은 `IMC_Weapons`가 빠진 자리에 **대화 전용 `IMC_Dialogue`** 를 넣어 받습니다.
+E는 그 컨텍스트에 넣지 않았습니다 — `IMC_Default`의 상호작용 키와 둘 다 발동해 한 번에 두 줄이 넘어갑니다.
+
+### 템플릿 HUD를 고치지 않고 내린 이유
+
+템플릿은 팀 스코어 UI(게임모드)와 탄약 카운터(컨트롤러)를 올렸고, 탄약 위젯 안에는 **옛 조준점**이 들어 있어 우리 것과 겹쳐 보였습니다.
+위젯을 편집하거나 복제하는 대신 아예 올리지 않는 쪽을 택했습니다 — 어차피 전부 사이버펑크 톤으로 다시 만들 것이라
+템플릿 위젯을 손보는 일은 두 번 하는 셈입니다.
+
+- 게임모드는 `AShooterGameMode::BeginPlay`를 건너뛰고 `AGameModeBase::BeginPlay`를 직접 부릅니다.
+  `ShooterUIClass`를 비우는 것만으로는 부족했습니다 — `CreateWidget`이 결과를 검사하기 **전에** null 클래스 에러를 찍습니다.
+  건너뛴 나머지는 추가 로컬 플레이어 생성 루프뿐이고 이 슬라이스는 싱글입니다.
+- 컨트롤러는 `Super::SetupInputComponent()` 직후 탄약 위젯을 `RemoveFromParent()` 하고 포인터를 비웁니다.
+  클래스를 비우지 않고 위젯만 내리는 것도 같은 경고 때문이고, 포인터를 비워야 템플릿의 HUD 갱신 핸들러가 자기 가드에 걸립니다.
+
+대가로 **탄약 표시와 피격 효과를 우리 것으로 다시 만들어야** 합니다. 둘 다 템플릿이 값을 방송하므로 구독만 하면 됩니다.
+
+### 대화 카메라 — 각도의 주인은 NPC
+
+"어떤 각도로 이 사람과 대화하나"는 대화 상대마다 다릅니다. 미션이 들면 한 미션에 NPC가 둘일 때 각도가 하나뿐이고,
+플레이어가 들면 어디서 말을 걸지 모릅니다. **NPC가 카메라 컴포넌트를 들고**, 대화를 열 때 자기 자신을 view target으로 넘깁니다.
+`SetViewTargetWithBlend`가 액터를 받고 그 액터의 카메라 컴포넌트를 쓰므로 카메라를 따로 꺼낼 필요가 없습니다.
+`ViewTarget`이 없으면 화면을 바꾸지 않아, 카메라 연출이 없는 NPC도 그대로 동작합니다.
+
+여기서 시점 입력 잠금이 전제가 됩니다 — 안 잠그면 카메라가 NPC를 비추는 동안 마우스가 폰을 계속 돌려
+복귀했을 때 엉뚱한 방향을 봅니다.
 
 ---
 
