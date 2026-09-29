@@ -320,18 +320,37 @@ C++ 서브클래스로 재부모하는 길은 막혔습니다 — 템플릿 트�
 
 ## HUD — 컨트롤러가 소유하고 폰을 구독한다
 
-9/23 기준 화면에 있는 것: 목표 문구, 상호작용 프롬프트, 대화창, 체력 바, 크로스헤어.
-**템플릿 HUD는 전부 내렸습니다** (아래).
+9/29 기준 화면에 있는 것은 위젯 열 개입니다 — 목표 문구, 상호작용 프롬프트, 대화창, 체력 바, 크로스헤어,
+탄약, 피격 비네트, 사망 화면, 미션 완료 창, 획득 알림. **템플릿 HUD는 전부 내렸습니다** (아래).
+
+열 개를 만들면서 드러난 것은 **위젯마다 구독 대상이 다르고, 그에 따라 배선이 두 갈래로 갈린다**는 점입니다.
+
+| 구독 대상 | 위젯 | 누가 연결하나 |
+|---|---|---|
+| **폰** | 체력 바, 크로스헤어, 탄약, 피격 비네트, 사망 화면 | 컨트롤러가 `BeginPlay`와 `OnPossess`에서 `BindToCharacter()` |
+| **월드** (등록부·알림 서브시스템) | 목표 문구, 미션 완료 창, 획득 알림 | 위젯이 `NativeConstruct`에서 스스로 조회·구독 |
+| **폰의 컴포넌트** | 상호작용 프롬프트 | 컨트롤러가 폰에서 컴포넌트를 찾아 `BindToComponent()` |
 
 ```text
 ANeonDistrictPlayerController
-  BeginPlay    위젯 생성 + AddToPlayerScreen + 즉시 바인딩
+  BeginPlay    위젯 생성 + AddToPlayerScreen(층) + 폰에 묶이는 것은 즉시 바인딩
   OnPossess    폰에 묶이는 위젯을 새 폰으로 재바인딩
   대화 중       크로스헤어 숨김, 이동·시점·무기 입력 잠금
 
-AShooterCharacter::OnDamaged(float)       → UHealthBarWidget    (템플릿 델리게이트 · 다이나믹)
-ANeonDistrictCharacter::OnAimingChanged(bool) → UCrosshairWidget (우리 델리게이트 · 일반 멀티캐스트)
+AShooterCharacter::OnDamaged(float)           → UHealthBarWidget, UHitFeedbackWidget  (템플릿 · 다이나믹)
+AShooterCharacter::OnBulletCountUpdated(…)    → UAmmoCounterWidget                    (템플릿 · 다이나믹)
+ANeonDistrictCharacter::OnAimingChanged(bool) → UCrosshairWidget                      (우리 것 · 일반 멀티캐스트)
+ANeonDistrictCharacter::OnDied(…)             → UDeathScreenWidget                    (우리 것 · 일반 멀티캐스트)
+UMissionRegistry::OnActiveMissionsChanged(…)  → UMissionObjectiveWidget, UMissionCompleteWidget
+UNotificationSubsystem::OnNotification(…)     → UNotificationWidget
 ```
+
+**폰에 붙는 쪽에만 배선이 필요한 이유는 부활입니다.** 위젯이 든 약한 포인터는 폰이 죽으면 스스로 `nullptr`이 되지만
+**새 폰을 아무도 알려주지 않습니다.** 월드에 붙는 쪽은 등록부와 알림 서브시스템이 월드에 하나뿐이라
+위젯이 직접 조회하면 끝이고, 컨트롤러는 만들어 올리기만 합니다 — "선택지가 있으면 주입, 유일하면 조회"가 그대로 나뉜 자리입니다.
+
+화면의 층은 `AddToPlayerScreen(ZOrder)`로 명시합니다. 생성 순서에 기대면 위젯 하나를 끼워 넣을 때마다 순서가 어긋납니다.
+비네트가 `-1`(체력·탄약을 덮으면 정작 볼 것을 가립니다), 평상시 HUD가 `0`, 획득 알림 `5`, 사망 화면 `10`, 미션 완료 창 `20`입니다.
 
 **왜 컨트롤러가 소유하나.** 폰은 죽고 컨트롤러는 남습니다. 캐릭터가 위젯을 만들면 죽을 때마다 새로 생겨 쌓이고,
 무엇보다 **부활한 폰은 빙의 전에 `BeginPlay`가 끝나** 위젯을 만드는 조건 자체가 거짓이 됩니다 (8-7).
@@ -386,6 +405,42 @@ E는 그 컨텍스트에 넣지 않았습니다 — `IMC_Default`의 상호작�
 
 여기서 시점 입력 잠금이 전제가 됩니다 — 안 잠그면 카메라가 NPC를 비추는 동안 마우스가 폰을 계속 돌려
 복귀했을 때 엉뚱한 방향을 봅니다.
+
+### 값이 줄었을 때만 — 같은 방송, 다른 해석
+
+템플릿 `OnDamaged(LifePercent)`는 피격뿐 아니라 **스폰·부활 때도 `1.0`으로 방송합니다.**
+체력 바에는 맞는 값이지만(가득 찬 바를 그려야 하므로) 피격 비네트에는 틀립니다 — 부활하자마자 화면이 번쩍입니다.
+
+직전 값을 기억해 **줄었을 때만** 반응하게 했습니다. 방송하는 쪽은 "체력이 이 값이다"만 말하고
+**"맞았다"는 판단은 구독하는 쪽이 합니다.** 방송에 `bWasDamaged` 같은 플래그를 더하면 체력 바까지 그것을 알게 되고,
+구독자가 늘 때마다 플래그가 늘어납니다.
+
+### 화면을 걷는 신호는 타이머가 아니라 빙의
+
+사망 화면은 죽은 뒤 재시작까지의 2초(`RestartDelay`)를 덮습니다. 언제 걷을지가 유일한 설계 지점이었습니다.
+타이머를 하나 더 두면 `RestartDelay`를 바꿀 때 둘을 같이 고쳐야 하고, 어긋나면 화면이 먼저 걷히거나 늦게까지 남습니다.
+
+그래서 **새 폰을 받는 것**을 신호로 삼았습니다. `BindToCharacter()`에 화면을 접는 한 줄을 넣으면
+위에서 본 `OnPossess` 배선이 그대로 "재시작이 끝났다"가 됩니다 — 배선 하나가 두 가지 일을 합니다.
+연출 길이는 C++이 `RestartDelay`를 UMG로 넘겨 재생 속도로 맞추므로, 값을 3초로 바꿔도 UMG는 손대지 않습니다.
+
+### 완료 신호는 등록부에서 받는다
+
+`CompleteMission()`은 `State = Completed` → `NotifyStateChanged()` → `Registry->Unregister(this)` 순으로 움직입니다.
+그래서 등록부의 "미션이 빠졌다" 방송을 완료 신호로 쓸 수 있고, 그 시점에 상태는 이미 `Completed`입니다.
+완료 창이 미션 액터를 따로 찾아 들고 있을 필요가 없습니다.
+
+빠짐과 `Completed` 상태를 **둘 다** 확인합니다. 지금은 완료 말고 등록부에서 빠질 길이 없지만
+"포기"나 "실패"가 생기면 같은 방송이 오고, 조건 하나로 버티면 그때 완료 창이 잘못 뜹니다.
+랭크와 사망 횟수는 메인 미션에만 있으므로 캐스팅으로 메인만 거릅니다 — 위젯이 미션 계층의 경계를 그대로 따릅니다.
+
+### 알림 통로 — 보내는 쪽이 받는 쪽을 모르게
+
+획득 알림에서 픽업이 HUD를 직접 부르면 창고 열쇠가 위젯 클래스를 알아야 합니다.
+문·셔터·미션 단계도 한 줄씩 띄우고 싶어지면 그때마다 HUD에 배선이 생깁니다.
+
+등록부와 같은 모양으로 `UNotificationSubsystem`을 하나 뒀습니다. 픽업은 한 줄로 문장을 흘리고 받는 쪽이 누구인지 모릅니다.
+문장 자체는 픽업이 `UPROPERTY`로 들고 있어 에디터에서 바꿀 수 있고, 통로는 `FText`를 그냥 나릅니다 — C++은 무엇을 주웠는지 모릅니다.
 
 ---
 
