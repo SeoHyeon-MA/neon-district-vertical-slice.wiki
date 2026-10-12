@@ -447,3 +447,130 @@ Y로 2.43배 늘려 둔 상태였습니다. 자식 컴포넌트가 그 스케일
 `-Mode=QueryTargets`와 `-ForceRulesCompile`을 그냥 돌리는 것으로는 풀리지 않습니다.
 `InstalledBuild.txt`를 잠시 옮겨 설치형 판정을 끈 상태에서 `QueryTargets`를 돌려야 하고, 직후 반드시 되돌립니다(위 항목 참조).
 작업 중 런처의 자동 업데이트를 꺼두면 재발 빈도가 줄어듭니다.
+
+---
+
+## 패키징 (10/12)
+
+마지막 주 첫날에 패키징을 한 번 돌려 봤습니다. **에디터에서 멀쩡한 프로젝트가 세 군데에서 막혔고**, 셋 다 마지막 날에 발견했으면 하루를 먹었을 것들입니다.
+
+### 유니티 빌드가 잘못된 include 를 가려준다
+
+빌드가 `fatal error C1083: 'Tests/AutomationEditorCommon.h': No such file or directory` 로 멈췄습니다.
+IDE 가 끼워 넣은 **에디터 전용 테스트 헤더**였고, 그 파일은 패키징에서 처음 단독으로 컴파일됐습니다.
+
+유니티 빌드는 여러 `.cpp` 를 한 덩어리로 묶으므로, 같은 덩어리의 다른 파일이 필요한 것을 이미 끌어왔으면 **불필요한 include 가 있어도 통과합니다.**
+"빠진 include 가 늦게 드러난다"의 거울상입니다 — 이쪽은 **남는 include** 가 가려집니다.
+
+> 같은 계열을 이 프로젝트에서 세 번 겪었습니다: `ObjectEditorUtils.h`, `<tiffio.h>`, `Tests/AutomationEditorCommon.h`.
+> 런타임 모듈에서 `UnrealEd`, `Editor/`, `AssetTools`, `Blutility`, `Factories/` 로 시작하는 헤더를 보면 거의 항상 사고입니다.
+
+### 에디터의 경고가 쿠킹에서는 에러가 된다
+
+쿠킹이 8분을 다 돌고 실패했는데 에러는 두 줄뿐이었습니다.
+
+```
+LogGameFeatures: Error: Asset manager settings do not include a rule for assets of
+  type GameFeatureData, which is required for game feature plugins to function
+```
+
+에디터에서는 **경고로 흘려보내던 것**입니다. `Config/DefaultGame.ini` 에 Asset Manager 규칙을 추가해 해결했습니다.
+
+```ini
+[/Script/Engine.AssetManagerSettings]
++PrimaryAssetTypesToScan=(PrimaryAssetType="GameFeatureData",AssetBaseClass="/Script/GameFeatures.GameFeatureData",...)
+```
+
+### C++ 생성자가 지정한 에셋은 쿠킹되지 않는다
+
+가장 값진 발견입니다. 쿠킹은 성공했는데 **실행하면 플레이어도 컨트롤러도 없었습니다.** 패키징된 게임 로그에:
+
+```
+LoadPackage: SkipPackage: /Game/NeonDistrict/Blueprints/BP_NeonDistrictCharacter
+  - The package to load does not exist on disk or in the loader
+```
+
+쿠커는 **에셋 레지스트리에 기록된 참조**를 따라갑니다. 그런데 **C++ 클래스의 CDO 는 에셋이 아니므로 레지스트리가 훑지 않습니다.**
+그래서 C++ 생성자나 함수에서 지정한 경로는 어느 형태든 보이지 않습니다.
+
+| 지정 방식 | 쿠킹에 포함 |
+|---|---|
+| 블루프린트에서 지정한 에셋·클래스 | **된다** |
+| `LoadClass(nullptr, TEXT("/Game/..."))` | 안 된다 |
+| C++ 생성자의 `TSoftObjectPtr` / `TSoftClassPtr` | **안 된다** |
+
+세 번째가 핵심입니다. "소프트 포인터면 쿠커가 따라간다"는 통념은 **그 포인터가 에셋(블루프린트·데이터에셋)에 들어 있을 때** 이야기입니다.
+우리는 같은 빌드 안에서 대조로 확인했습니다 — 블루프린트에 꽂은 `Unarmed Anim Asset` 은 들어갔고, 무기 C++ 생성자가 지정한 총 메시는 빠졌습니다.
+
+> **중간에 속기 쉬운 지점**: 1차 실행에서는 총 메시가 로그에 안 나와 "들어갔다"고 읽었는데,
+> 캐릭터가 없어 무기가 생성조차 되지 않아 **로드를 시도하지 않았을** 뿐이었습니다. 없는 증거를 증거로 읽은 셈입니다.
+
+해결은 둘입니다. 남은 기간을 생각해 전자를 택했습니다.
+
+```ini
++DirectoriesToAlwaysCook=(Path="/Game/NeonDistrict")
++DirectoriesToAlwaysCook=(Path="/Game/Variant_Shooter")
++DirectoriesToAlwaysCook=(Path="/Game/Fab")
++DirectoriesToAlwaysCook=(Path="/Game/Weapons")
+```
+
+정석은 경로를 **블루프린트가 지정하는 프로퍼티로 옮기는 것**입니다.
+
+### 패키징은 일정의 마지막이 아니라 처음에 한 번 돌린다
+
+위 셋은 전부 **에디터에서는 보이지 않습니다.** 한 바퀴가 1~10분이고 실패하면 고쳐서 또 돌려야 하므로,
+마지막 날에 처음 돌리면 그날이 사라집니다. 우리는 다섯 바퀴 만에 깨끗한 빌드를 얻었습니다.
+
+그리고 **쿠킹 성공이 곧 동작은 아닙니다.** 위 세 번째 문제는 쿠킹을 통과하고 실행 시에만 드러났습니다.
+패키징한 뒤에는 반드시 `.exe` 를 실행하고 `Saved/Logs` 의 로그에서 `SkipPackage` 와 `Failed to find object` 를 확인합니다.
+
+---
+
+## 게임플레이 코드 (10/12)
+
+### 움직일 컴포넌트는 Mobility 가 Movable 이어야 한다
+
+셔터가 `Open()` 도 불리고 Tick 도 도는데 제자리였습니다. 로그가 그대로 말해 줬습니다.
+
+```
+Mobility of ...WarehouseShutter... : Mesh has to be 'Movable' if you'd like to move.
+```
+
+`Static` 컴포넌트는 런타임 이동이 **조용히 무시**되고 경고만 프레임마다 쌓입니다. 생성자에서 `SetMobility(EComponentMobility::Movable)` 로 못 박으면
+새로 놓는 액터가 기본으로 옳습니다. **이미 배치된 액터는 저장된 값이 생성자를 이기므로** 레벨에서 따로 고쳐야 합니다.
+
+### `bOnlyOwnerSee` 는 소유 플레이어가 없으면 아무도 가리지 않는다
+
+1인칭 게임의 캐릭터는 "내가 보는 몸"과 "남이 보는 몸"을 두 플래그로 가릅니다.
+
+```
+First Person Mesh     bOnlyOwnerSee = true     나만 본다
+Mesh (CharacterMesh0) bOwnerNoSee   = true     나만 못 본다
+```
+
+플레이어에게는 이 둘이 관객을 정확히 둘로 가릅니다. **그런데 적에게는 성립하지 않습니다** — 소유 플레이어가 없으니 "소유자" 기준 자체가 없습니다.
+그 결과 적은 1인칭 메시도, 1인칭 총도 **같이 그려집니다.** 적이 총을 두 자루 들고 있던 원인입니다.
+
+증거는 그 전에 이미 나와 있었습니다. 적의 `First Person Mesh` 의 `Visible` 을 껐더니 **적이 통째로 사라졌습니다** —
+보이던 몸이 1인칭 메시였다는 뜻입니다.
+
+플래그 해석에 기대지 말고 조건을 직접 거는 편이 안전합니다.
+
+```cpp
+if (PawnOwner && !PawnOwner->IsPlayerControlled())
+{
+    GunMesh->SetVisibility(false, true);
+}
+```
+
+### 같은 컴포넌트에 `bOwnerNoSee` 와 `bOnlyOwnerSee` 를 함께 켜면 아무도 못 본다
+
+적이 통째로 안 보여 한참 헤맸는데, `CharacterMesh0` 에 둘 다 체크돼 있었습니다.
+"소유자는 못 본다" + "소유자만 본다" = 볼 수 있는 사람이 없습니다. Details 패널에서 두 칸이 붙어 있어 잘못 누르기 쉽습니다.
+
+### 1인칭 메시는 팔이 아니라 전신이다
+
+UE5 템플릿의 1인칭 메시는 3인칭과 **같은 전신 메시**입니다. 카메라가 그 메시의 `head` 본에 붙어 있어 사실상 머리 안에 들어가 있고,
+머리·어깨·허벅지가 화면 가장자리로 삐져나옵니다. `HideBoneByName` 으로 부위를 숨기되, **팔의 조상 본(`spine_03`, `clavicle_*`)을 숨기면 팔도 함께 사라집니다.**
+
+삐져나온 부위가 **잘린 단면으로 보이면** 그건 근접 클리핑입니다. `r.SetNearClipPlane 1` 로 확인하고, 맞으면 Project Settings 의 Near Clip Plane 을 낮춥니다.
